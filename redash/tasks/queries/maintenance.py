@@ -166,6 +166,8 @@ def remove_ghost_locks():
 def refresh_schema(data_source_id):
     ds = models.DataSource.get_by_id(data_source_id)
     logger.info("task=refresh_schema state=start ds_id=%s", ds.id)
+    # Close DB connection to prevent holding a connection while the schema is fetched (as execute_query does)
+    models.db.session.close()
     start_time = time.time()
     try:
         ds.get_schema(refresh=True)

@@ -1,4 +1,6 @@
+import contextlib
 import errno
+import json
 import os
 import signal
 import sys
@@ -16,8 +18,109 @@ from rq.worker import (
 
 from redash import statsd_client
 
+
+class ReusedHorseWorker(Worker):
+    """
+    Runs jobs in a work horse process on systems without os.fork().
+
+    A work horse started with posix_spawn() is a new interpreter: loading redash takes seconds, and it does not
+    inherit the application context of the worker. So the horse (redash.tasks.horse) loads redash and enters the
+    application context once, then runs the jobs it is given one after another. It talks to the worker through
+    two pipes: the worker writes each job to its stdin as one line of JSON, and the horse writes one byte to fd 3
+    when it is ready ("r") and when it has finished a job ("d"). A horse that is killed (the job timed out or was
+    cancelled) or dies is replaced by a new one.
+    """
+
+    _horse = None  # (pid, its stdin, read end of its fd 3)
+
+    def bootstrap(self, *args, **kwargs):
+        super().bootstrap(*args, **kwargs)
+        self._start_horse()
+
+    def teardown(self):
+        super().teardown()
+        if self._horse is not None:
+            pid, stdin, events = self._horse
+            self._horse = None
+            stdin.close()
+            os.close(events)
+            os.waitpid(pid, 0)
+
+    def _start_horse(self):
+        stdin_r, stdin_w = os.pipe()
+        events_r, events_w = os.pipe()
+        try:
+            pid = os.posix_spawn(
+                sys.executable,
+                [sys.executable, "-m", "redash.tasks.horse"],
+                os.environ,
+                file_actions=[(os.POSIX_SPAWN_DUP2, stdin_r, 0), (os.POSIX_SPAWN_DUP2, events_w, 3)],
+                setpgroup=0,
+            )
+        except BaseException:
+            os.close(stdin_w)
+            os.close(events_r)
+            raise
+        finally:
+            os.close(stdin_r)
+            os.close(events_w)
+        self._horse = (pid, os.fdopen(stdin_w, "w"), events_r)
+        self._horse_ready = False
+
+    def _reap_horse(self):
+        """Waits for the horse that has closed fd 3 (it exited or was killed) and starts the next one."""
+        pid, stdin, events = self._horse
+        self._horse = None
+        stdin.close()
+        os.close(events)
+        result = (None, None, None)
+        with contextlib.suppress(ChildProcessError):
+            result = os.wait4(pid, 0)
+        self._start_horse()
+        return result
+
+    def fork_work_horse(self, job, queue):
+        os.environ["RQ_WORKER_ID"] = self.name
+        os.environ["RQ_EXECUTION_ID"] = self.execution.id
+        for _ in range(2):
+            if not self._horse_ready:
+                # Hand the job over only once the horse can start it at once: the monitoring of the job
+                # (HardLimitingWorker) expects it to have started when the first monitoring interval ends.
+                if os.read(self._horse[2], 1) != b"r":
+                    self._reap_horse()
+                    continue
+                self._horse_ready = True
+            pid, stdin, _ = self._horse
+            assignment = {
+                "worker_key": self.key,
+                "worker_name": self.name,
+                "execution_id": self.execution.id,
+                "job_id": job.id,
+                "queue": queue.name,
+            }
+            try:
+                stdin.write(json.dumps(assignment) + "\n")
+                stdin.flush()
+            except BrokenPipeError:
+                self._reap_horse()
+                continue
+            self._horse_pid = pid
+            self.procline(f"Handed over to {pid} at {now().timestamp()}")
+            return
+        raise RuntimeError("the work horse exited before it was given the job")
+
+    def wait_for_horse(self):
+        """Waits until the horse has finished the job, or has exited (it was killed or died)."""
+        pid, _, events = self._horse
+        if os.read(events, 1) == b"d":
+            return pid, os.EX_OK, None
+        return self._reap_horse()
+
+
+if not hasattr(os, "fork"):
+    BaseWorker = ReusedHorseWorker
 # HerokuWorker does not work in OSX https://github.com/getredash/redash/issues/5413
-if sys.platform == "darwin":
+elif sys.platform == "darwin":
     BaseWorker = Worker
 else:
     BaseWorker = HerokuWorker

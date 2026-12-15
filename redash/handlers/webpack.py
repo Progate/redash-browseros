@@ -3,7 +3,10 @@ import os
 
 from flask import url_for
 
-WEBPACK_MANIFEST_PATH = os.path.join(os.path.dirname(__file__), "../../client/dist/", "asset-manifest.json")
+from redash import settings
+
+# The manifest sits next to the assets it lists (the default is ../client/dist from the redash package, as before)
+WEBPACK_MANIFEST_PATH = os.path.join(settings.STATIC_ASSETS_PATH, "asset-manifest.json")
 
 
 def configure_webpack(app):

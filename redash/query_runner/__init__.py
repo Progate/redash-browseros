@@ -8,7 +8,6 @@ import sqlparse
 from dateutil import parser
 from rq.timeouts import JobTimeoutException
 from sqlparse.exceptions import SQLParseError
-from sshtunnel import open_tunnel
 
 from redash import settings, utils
 from redash.utils.requests_session import (
@@ -533,6 +532,9 @@ def with_ssh_tunnel(query_runner, details):
 
             stack = ExitStack()
             try:
+                # sshtunnel (and paramiko under it) is an optional dependency: only data sources with an SSH tunnel need it
+                from sshtunnel import open_tunnel
+
                 bastion_address = (details["ssh_host"], details.get("ssh_port", 22))
                 remote_address = (remote_host, remote_port)
                 auth = {

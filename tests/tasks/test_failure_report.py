@@ -54,7 +54,7 @@ class TestSendAggregatedErrorsTask(BaseTestCase):
         self.assertFalse(email_pending)
 
     def test_does_not_indicate_when_not_near_limit_for_a_query(self):
-        self.notify(schedule_failures=settings.MAX_FAILURE_REPORTS_PER_QUERY / 2)
+        self.notify(schedule_failures=settings.MAX_FAILURE_REPORTS_PER_QUERY // 2)
         failures = self.send_email(self.factory.user)
 
         self.assertFalse(failures[0]["comment"])

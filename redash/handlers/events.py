@@ -1,5 +1,3 @@
-import geolite2
-import maxminddb
 from flask import request
 from user_agents import parse as parse_ua
 
@@ -9,6 +7,13 @@ from redash.permissions import require_admin
 
 def get_location(ip):
     if ip is None:
+        return "Unknown"
+
+    # maxminddb-geolite2 (the GeoLite2 database) is an optional dependency: without it the location is unknown
+    try:
+        import geolite2
+        import maxminddb
+    except ImportError:
         return "Unknown"
 
     with maxminddb.open_database(geolite2.geolite2_database()) as reader:

@@ -38,10 +38,9 @@ dependencies = [
     "jinja2==3.1.6",
     "jsonschema==4.26.0",
     "markupsafe==3.0.3",
-    "maxminddb-geolite2==2018.703",
     "parsedatetime==2.6",
     "passlib==1.7.4",
-    "psycopg2-binary==2.9.13",
+    "pg8000==1.31.5",
     "pyjwt==2.15.0",
     "pyopenssl==26.4.0",
     "pypd==1.1.0",
@@ -64,7 +63,6 @@ dependencies = [
     "sqlalchemy-searchable==2.2.0",
     "sqlalchemy-utils==0.42.1",
     "sqlparse==0.6.0",
-    "sshtunnel==0.4.0",
     "statsd==4.0.1",
     "supervisor==4.3.0",
     "supervisor-checks==0.8.1",
@@ -77,7 +75,6 @@ dependencies = [
     "tzlocal==5.4.4",
     "pyodbc==5.3.0",
     "debugpy>=1.8.9,<2.0.0",
-    "paramiko==3.5.1",
     "oracledb==26.0.1",
     "ibm-db>=3.2.7,<4.0.0; platform_machine == 'x86_64' or platform_machine == 'AMD64'",
 ]
@@ -92,6 +89,15 @@ force-exclude = '''
 '''
 
 [dependency-groups]
+# Data sources with an SSH tunnel (sshtunnel and paramiko are LGPL)
+ssh_tunnel = [
+    "paramiko==3.5.1",
+    "sshtunnel==0.4.0",
+]
+# The location of events, from the GeoLite2 database (CC BY-SA)
+geoip = [
+    "maxminddb-geolite2==2018.703",
+]
 all_ds = [
     "atsd-client==3.0.6",
     "azure-core>=1.38.0",

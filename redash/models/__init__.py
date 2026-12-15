@@ -6,7 +6,16 @@ import re
 import time
 
 import pytz
-from sqlalchemy import UniqueConstraint, and_, cast, distinct, func, or_, text
+from sqlalchemy import (
+    UniqueConstraint,
+    and_,
+    bindparam,
+    cast,
+    distinct,
+    func,
+    or_,
+    text,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, DOUBLE_PRECISION, JSONB
 from sqlalchemy.event import listens_for
 from sqlalchemy.ext.hybrid import hybrid_property
@@ -751,7 +760,9 @@ class Query(ChangeTrackingMixin, TimestampMixin, BelongsToOrgMixin, db.Model):
                    JOIN data_source_groups ON queries.data_source_id = data_source_groups.data_source_id
                    WHERE queries.id in :ids"""
 
-        return db.session.execute(text(query), {"ids": tuple(query_ids)}).fetchall()
+        return db.session.execute(
+            text(query).bindparams(bindparam("ids", expanding=True)), {"ids": list(query_ids)}
+        ).fetchall()
 
     def update_latest_result_by_query_hash(self):
         query_hash = self.query_hash

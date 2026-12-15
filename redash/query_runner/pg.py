@@ -1,12 +1,15 @@
 import logging
 import os
-import select
+import shlex
+import socket
+import ssl
+import struct
 from base64 import b64decode
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
-import psycopg2
-from psycopg2.extras import Range
+import pg8000.dbapi
+from pg8000.types import Range
 
 from redash.query_runner import (
     TYPE_BOOLEAN,
@@ -55,20 +58,76 @@ types_map = {
 }
 
 
-def _wait(conn, timeout=None):
-    while 1:
-        try:
-            state = conn.poll()
-            if state == psycopg2.extensions.POLL_OK:
-                break
-            elif state == psycopg2.extensions.POLL_WRITE:
-                select.select([], [conn.fileno()], [], timeout)
-            elif state == psycopg2.extensions.POLL_READ:
-                select.select([conn.fileno()], [], [], timeout)
-            else:
-                raise psycopg2.OperationalError("poll() returned %s" % state)
-        except select.error:
-            raise psycopg2.OperationalError("select.error received")
+def _cancel(connection, host, port):
+    """Asks the server to cancel the query running on the connection (a CancelRequest, as libpq's PQcancel sends)."""
+    key = connection._backend_key_data
+    if key is None:
+        return
+    try:
+        with socket.create_connection((host, port), timeout=10) as sock:
+            sock.sendall(struct.pack("!ii", 16, 80877102) + key)
+    except OSError:
+        logger.exception("Failed to cancel the query")
+
+
+def _error_message(error):
+    """Formats a server error like libpq does (the message, then its DETAIL and HINT)."""
+    fields = error.args[0] if error.args and isinstance(error.args[0], dict) else None
+    if fields is None:
+        return str(error)
+    lines = [fields.get("M", "")]
+    if "D" in fields:
+        lines.append("DETAIL:  " + fields["D"])
+    if "H" in fields:
+        lines.append("HINT:  " + fields["H"])
+    return "\n".join(lines)
+
+
+def _ssl_context(sslmode, sslrootcert=None, sslcert=None, sslkey=None):
+    """
+    The ssl_context argument of pg8000.dbapi.connect() for a libpq sslmode: False is no SSL, None tries SSL and falls
+    back to no SSL when the server refuses it, and a context requires SSL.
+    """
+    if sslmode == "disable":
+        return False
+    if sslmode in ("allow", "prefer") and not sslcert:
+        return None
+    if sslmode in ("verify-ca", "verify-full") or (sslmode == "require" and sslrootcert):
+        context = ssl.create_default_context(cafile=sslrootcert)
+        context.check_hostname = sslmode == "verify-full"
+    else:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    if sslcert:
+        context.load_cert_chain(sslcert, sslkey)
+    return context
+
+
+def _connect(configuration, ssl_config, dsn=None, user=None, password=None):
+    dsn = dict(dsn or {})
+    application_name = dsn.pop("application_name", None)
+    options = dsn.pop("options", None)
+    connect_timeout = int(dsn.pop("connect_timeout", 0) or 0)
+    connection = pg8000.dbapi.connect(
+        user=configuration.get("user") if user is None else user,
+        password=configuration.get("password") if password is None else password,
+        host=configuration.get("host"),
+        port=configuration.get("port") or 5432,
+        database=configuration.get("dbname"),
+        ssl_context=_ssl_context(
+            ssl_config.get("sslmode", "prefer"),
+            ssl_config.get("sslrootcert"),
+            ssl_config.get("sslcert"),
+            ssl_config.get("sslkey"),
+        ),
+        application_name=application_name,
+        startup_params={"options": options} if options else None,
+        # As libpq's connect_timeout, bounds connecting only: queries may run longer
+        timeout=connect_timeout if connect_timeout > 0 else None,
+    )
+    connection._usock.settimeout(None)
+    return connection
 
 
 def full_table_name(schema, name):
@@ -139,11 +198,20 @@ def _get_ssl_config(configuration):
 
 
 def _parse_dsn(configuration):
+    """Reads the extra parameters: libpq's key=value connection string, with application_name, options and connect_timeout."""
     standard_params = {"user", "password", "host", "port", "dbname"}
-    params = psycopg2.extensions.parse_dsn(configuration.get("dsn", ""))
+    params = {}
+    for item in shlex.split(configuration.get("dsn", "") or ""):
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise ValueError('Missing "=" after "{}" in the parameters'.format(key))
+        params[key.strip()] = value.strip()
     overlap = standard_params.intersection(params.keys())
     if overlap:
         raise ValueError("Extra parameters may not contain {}".format(overlap))
+    unsupported = set(params.keys()) - {"application_name", "options", "connect_timeout"}
+    if unsupported:
+        raise ValueError("Unsupported parameters: {}".format(", ".join(sorted(unsupported))))
     return params
 
 
@@ -196,11 +264,10 @@ class PostgreSQL(BaseSQLQueryRunner):
     @classmethod
     def custom_json_encoder(cls, dec, o):
         if isinstance(o, Range):
-            # From: https://github.com/psycopg/psycopg2/pull/779
-            if o._bounds is None:
+            if o.is_empty:
                 return ""
 
-            items = [o._bounds[0], str(o._lower), ", ", str(o._upper), o._bounds[1]]
+            items = [o.bounds[0], str(o.lower), ", ", str(o.upper), o.bounds[1]]
 
             return "".join(items)
         return None
@@ -254,29 +321,20 @@ class PostgreSQL(BaseSQLQueryRunner):
 
     def _get_connection(self):
         self.ssl_config = _get_ssl_config(self.configuration)
-        self.dsn = _parse_dsn(self.configuration)
-        connection = psycopg2.connect(
-            user=self.configuration.get("user"),
-            password=self.configuration.get("password"),
-            host=self.configuration.get("host"),
-            port=self.configuration.get("port"),
-            dbname=self.configuration.get("dbname"),
-            async_=True,
-            **self.ssl_config,
-            **self.dsn,
-        )
-
-        return connection
+        try:
+            self.dsn = _parse_dsn(self.configuration)
+            return _connect(self.configuration, self.ssl_config, self.dsn)
+        except BaseException:
+            _cleanup_ssl_certs(self.ssl_config)
+            raise
 
     def run_query(self, query, user):
         connection = self._get_connection()
-        _wait(connection, timeout=10)
 
         cursor = connection.cursor()
 
         try:
             cursor.execute(query)
-            _wait(connection)
 
             if cursor.description is not None:
                 columns = self.fetch_columns([(i[0], types_map.get(i[1], None)) for i in cursor.description])
@@ -287,17 +345,20 @@ class PostgreSQL(BaseSQLQueryRunner):
             else:
                 error = "Query completed but it returned no data."
                 data = None
-        except (select.error, OSError):
+        except (OSError, pg8000.dbapi.InterfaceError):
             error = "Query interrupted. Please retry."
             data = None
-        except psycopg2.DatabaseError as e:
-            error = str(e)
+        except pg8000.dbapi.DatabaseError as e:
+            error = _error_message(e)
             data = None
         except (KeyboardInterrupt, InterruptException, JobTimeoutException):
-            connection.cancel()
+            _cancel(connection, self.configuration.get("host"), self.configuration.get("port") or 5432)
             raise
         finally:
-            connection.close()
+            try:
+                connection.close()
+            except (OSError, pg8000.dbapi.InterfaceError):
+                pass
             _cleanup_ssl_certs(self.ssl_config)
 
         return data, error
@@ -317,18 +378,10 @@ class Redshift(PostgreSQL):
 
         sslrootcert_path = os.path.join(os.path.dirname(__file__), "./files/redshift-ca-bundle.crt")
 
-        connection = psycopg2.connect(
-            user=self.configuration.get("user"),
-            password=self.configuration.get("password"),
-            host=self.configuration.get("host"),
-            port=self.configuration.get("port"),
-            dbname=self.configuration.get("dbname"),
-            sslmode=self.configuration.get("sslmode", "prefer"),
-            sslrootcert=sslrootcert_path,
-            async_=True,
+        return _connect(
+            self.configuration,
+            {"sslmode": self.configuration.get("sslmode", "prefer"), "sslrootcert": sslrootcert_path},
         )
-
-        return connection
 
     @classmethod
     def configuration_schema(cls):
@@ -530,18 +583,12 @@ class RedshiftIAM(Redshift):
         )
         db_user = credentials["DbUser"]
         db_password = credentials["DbPassword"]
-        connection = psycopg2.connect(
+        return _connect(
+            self.configuration,
+            {"sslmode": self.configuration.get("sslmode", "prefer"), "sslrootcert": sslrootcert_path},
             user=db_user,
             password=db_password,
-            host=self.configuration.get("host"),
-            port=self.configuration.get("port"),
-            dbname=self.configuration.get("dbname"),
-            sslmode=self.configuration.get("sslmode", "prefer"),
-            sslrootcert=sslrootcert_path,
-            async_=True,
         )
-
-        return connection
 
 
 class CockroachDB(PostgreSQL):

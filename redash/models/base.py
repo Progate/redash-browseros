@@ -2,10 +2,16 @@ import functools
 
 from flask_sqlalchemy import SQLAlchemy
 from flask_sqlalchemy.query import Query as BaseQuery
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import REGCONFIG, UUID
 from sqlalchemy.orm import configure_mappers, object_session
 from sqlalchemy.pool import NullPool
-from sqlalchemy_searchable import SearchQueryMixin, make_searchable, vectorizer
+from sqlalchemy.types import TypeDecorator
+from sqlalchemy_searchable import (
+    SearchQueryMixin,
+    make_searchable,
+    search_manager,
+    vectorizer,
+)
 
 from redash import settings
 from redash.utils import json_dumps, json_loads
@@ -41,8 +47,30 @@ class SearchBaseQuery(BaseQuery, SearchQueryMixin):
     The SQA query class to use when full text search is wanted.
     """
 
+    def search(self, search_query, vector=None, regconfig=None, sort=False):
+        # parse_websearch takes a regconfig. Given as a string, it would be bound as a string, which pg8000 sends
+        # with its type (character varying has no implicit cast to regconfig)
+        if regconfig is None:
+            regconfig = search_manager.options["regconfig"]
+        return super().search(search_query, vector=vector, regconfig=db.cast(regconfig, REGCONFIG), sort=sort)
+
+
+class IntegerKey(TypeDecorator):
+    """
+    The integer of primary and foreign keys. Ids often come from URLs as strings, and a string compared with an
+    integer would be bound as a string: pg8000 sends each parameter with its type, so PostgreSQL would refuse to
+    compare integer with character varying. A value compared with a key is bound as an integer instead.
+    """
+
+    impl = db.Integer
+    cache_ok = True
+
+    def coerce_compared_value(self, op, value):
+        return self
+
 
 @vectorizer(db.Integer)
+@vectorizer(IntegerKey)
 def integer_vectorizer(column):
     return db.func.cast(column, db.Text)
 
@@ -92,7 +120,7 @@ class GFKBase:
         self.object_id = value.id
 
 
-key_definitions = settings.dynamic_settings.database_key_definitions((db.Integer, {}))
+key_definitions = settings.dynamic_settings.database_key_definitions((IntegerKey, {}))
 
 
 def key_type(name):
